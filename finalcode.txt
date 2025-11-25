@@ -1,0 +1,1743 @@
+# -----------------------------------------------------------------
+# --- SETUP: LOAD LIBRARIES, DATA, & PARALLEL CLUSTER
+# -----------------------------------------------------------------
+
+# --- Load Libraries ---
+library(caret)
+library(caretEnsemble)
+library(recipes) # For building a preprocessing pipeline
+library(glmnet)
+library(doParallel)
+library(dplyr)
+library(xgboost)
+library(randomForest)
+library(e1071) # Kept for caret
+library(tidyr)
+library(pls)
+library(ModelMetrics)
+library(ggplot2)
+library(scales)
+library(purrr)
+library(lattice)
+library(tibble)
+library(viridis)
+library(knitr)
+library(pROC)
+library(kknn) # Added from v2
+library(yardstick) # Added from v2
+
+# --- Helper Function for Metrics ---
+calculate_metrics <- function(pred_classes, obs_classes, prob_higher_PO, obs_binary) {
+  levels_vec <- c("lower_PO", "higher_PO")
+  
+  pred_classes_factor <- factor(pred_classes, levels = levels_vec)
+  obs_classes_factor <- factor(obs_classes, levels = levels_vec)
+  
+  # Check if we have enough data for confusionMatrix
+  if (length(levels(pred_classes_factor)) < 2 ||
+      length(levels(obs_classes_factor)) < 2 ||
+      length(unique(na.omit(pred_classes_factor))) < 2 || length(unique(na.omit(obs_classes_factor))) < 2) {
+    
+    warning("Cannot calculate confusion matrix metrics: data has less than 2 classes after NA removal.")
+    return(list(
+      Accuracy = NA, AccuracyLower = NA, AccuracyUpper = NA, Kappa = NA,
+      Balanced_Accuracy = NA, Precision = NA, Recall = NA, F1 = NA,
+      Sensitivity = NA, Specificity = NA, Brier = NA
+    ))
+  }
+  
+  cm <- tryCatch(
+    caret::confusionMatrix(pred_classes_factor, obs_classes_factor, positive = "higher_PO"),
+    error = function(e) { warning(e$message); NULL }
+  )
+  
+  if(is.null(cm)) {
+    return(list(Accuracy = NA, AccuracyLower = NA, AccuracyUpper = NA, Kappa = NA,
+                Balanced_Accuracy = NA, Precision = NA, Recall = NA, F1 = NA,
+                Sensitivity = NA, Specificity = NA, Brier = NA))
+  }
+  
+  precision <- cm$byClass["Pos Pred Value"]
+  recall <- cm$byClass["Recall"]
+  # Prevent division by zero if precision or recall are 0
+  if (is.na(precision) ||
+      is.na(recall) || (precision + recall == 0)) {
+    f1 <- NA
+  } else {
+    f1 <- 2 * (precision * recall) / (precision + recall)
+  }
+  
+  # Brier score
+  brier_score <- tryCatch({
+    ModelMetrics::brier(obs_binary, prob_higher_PO)
+  }, error = function(e) NA)
+  
+  
+  # Return all metrics
+  return(list(
+    Accuracy = cm$overall["Accuracy"],
+    AccuracyLower = cm$overall["AccuracyLower"],
+    AccuracyUpper = cm$overall["AccuracyUpper"],
+    Kappa = cm$overall["Kappa"],
+    Balanced_Accuracy = cm$byClass["Balanced Accuracy"],
+    Precision = precision,
+    Recall = recall,
+    F1 = f1,
+    Sensitivity = cm$byClass["Sensitivity"],
+    Specificity = cm$byClass["Specificity"],
+    Brier = brier_score
+  ))
+}
+# --- END Helper Function ---
+
+# --- Parallel Setup ---
+# Adjust cores as needed for your machine
+# Using one less than total cores
+cores_to_use <- max(1, detectCores() - 1)
+cl <- makePSOCKcluster(cores_to_use)
+registerDoParallel(cl)
+cat(paste("Registered", cores_to_use, "cores for parallel processing.\n"))
+
+
+# --- Load and Prepare Data ---
+# ASSUMPTION: 'gordon', 'palata_all_T1', and 'palata_all_T2'
+# data frames are loaded in your R environment.
+
+# Rename 'gordon' to 'gordon_df' for clarity
+gordon_df <- as.data.frame(gordon)
+
+# Recode PO: 1 = lower_PO, 2 = higher_PO
+gordon_df$PO <- factor(ifelse(gordon_df$PO == 1, "lower_PO", "higher_PO"),
+                       levels = c("lower_PO", "higher_PO"))
+
+# Remove any rows with NA values
+complete_rows <- complete.cases(gordon_df)
+gordon_df <- gordon_df[complete_rows, ]
+
+# Create 'x' (predictors) and 'y' (outcome) for PART 1
+# Part 2 will use the 'gordon_df' data frame directly with a recipe
+x <- as.data.frame(gordon_df[, names(gordon_df) != "PO"])
+y <- gordon_df$PO
+
+
+# -----------------------------------------------------------------
+# --- PART 1: UNBIASED PERFORMANCE ESTIMATION (NESTED CV) ---
+# -----------------------------------------------------------------
+# PURPOSE: 
+# To get a 'true', unbiased estimate of how a *pipeline*
+# (feature selection + model stacking) will perform on new data.
+#
+# NOTE: All models trained in this part are *thrown away*.
+# Their *only* purpose is to generate the unbiased hold-out
+# predictions needed to calculate the final, true performance.
+# -----------------------------------------------------------------
+
+cat("\n\n--- STARTING PART 1: UNBIASED PERFORMANCE ESTIMATION (NESTED CV) ---\n")
+
+# --- Define ALL Controls and Grids for Nested CV ---
+# These controls are for the *INNER* loops of the nested CV
+tune_ctrl_nested <- trainControl(
+    method = "repeatedcv", number = 5, repeats = 5,
+    classProbs = TRUE, summaryFunction = twoClassSummary, allowParallel = TRUE
+)
+base_model_ctrl_nested <- trainControl(
+    method = "repeatedcv", number = 5, repeats = 5,
+    classProbs = TRUE, summaryFunction = twoClassSummary, allowParallel = TRUE
+)
+
+# Grids for inner-loop tuning
+elasticnet_grid_nested <- expand.grid(
+    alpha = seq(0.1, 1, by = 0.1),
+    lambda = c(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1)
+)
+xgb_grid_nested <- expand.grid(
+    nrounds = c(50, 100), max_depth = c(2, 4), eta = c(0.1, 0.3),
+    gamma = c(0), colsample_bytree = c(0.8), min_child_weight = c(1), subsample = c(0.8)
+)
+
+# Dynamically set 'mtry' for Random Forest
+if (exists("x") && is.data.frame(x)) {
+    num_pred_part1 <- ncol(x)
+    rf_mtry_part1 <- unique(floor(c(2, sqrt(num_pred_part1))))
+    # Ensure mtry is valid ( > 0 and <= total predictors)
+    rf_mtry_part1 <- rf_mtry_part1[rf_mtry_part1 <= num_pred_part1 & rf_mtry_part1 > 0]
+    if (length(rf_mtry_part1) == 0) rf_mtry_part1 <- 1
+    rf_grid_part1 <- expand.grid(mtry = rf_mtry_part1)
+} else {
+    rf_grid_part1 <- expand.grid(mtry = 2) # Fallback
+    warning("Object 'x' not found for PART 1 mtry calculation. Using default mtry=2.")
+}
+
+# --- REMOVED svmRadial ---
+tuneGrids_nested <- list(
+    rf = rf_grid_part1,
+    glmnet = elasticnet_grid_nested, 
+    xgbTree = xgb_grid_nested, 
+    pls = NULL,
+    knn = NULL        # Let caret auto-tune k
+)
+algorithmList_nested <- c("glmnet", "rf", "xgbTree", "pls", "knn")
+
+# --- Define OUTER Folds (for evaluation only) ---
+set.seed(123)
+outer_folds <- createMultiFolds(y, k = 10, times = 20)
+
+# --- Run the Outer Loop ---
+# This loop iterates 10*20 = 200 times
+outer_loop_results <- foreach(
+    i = seq_along(outer_folds), .combine = 'rbind',
+    .packages = c("caret", "caretEnsemble", "glmnet", "xgboost", "randomForest", "pls", "dplyr", "purrr", "e1071", "kknn"),
+    .errorhandling = 'pass' # Pass errors instead of stopping
+) %dopar% {
+    
+    # Initialize a result_df to ensure it's returned even on error
+    result_df <- data.frame(obs = factor(levels = c("lower_PO", "higher_PO")),
+                             prob_higher_PO = numeric(),
+                             prob_lower_PO = numeric(),
+                             fold = character(),
+                             num_selected = integer()) # <-- ADDED num_selected
+
+    cat(paste0("Running Outer Fold: ", names(outer_folds)[i], "\n"))
+    
+    # 1.1: Get outer training and test sets
+    train_indices <- outer_folds[[i]]
+    test_indices <- setdiff(seq_along(y), train_indices)
+    x_outer_train <- x[train_indices, ]
+    y_outer_train <- y[train_indices]
+    x_outer_test <- x[test_indices, ]
+    y_outer_test <- y[test_indices]
+
+    # --- START OF INNER PIPELINE ---
+    # This *entire* pipeline runs ONLY on 'x_outer_train' and 'y_outer_train'
+    # This prevents any leakage from the 'outer_test' set.
+    # 1.2: Inner Feature Selection (on outer_train data)
+    elasticnet_model_inner <- caret::train(
+        x = x_outer_train, y = y_outer_train, method = "glmnet",
+        trControl = tune_ctrl_nested, metric = "ROC", tuneGrid = elasticnet_grid_nested
+    )
+    
+    nonzero_coef <- coef(elasticnet_model_inner$finalModel, elasticnet_model_inner$bestTune$lambda)
+    selected_vars_inner <- rownames(nonzero_coef)[as.vector(nonzero_coef != 0)]
+    selected_vars_inner <- selected_vars_inner[!selected_vars_inner %in% "(Intercept)"]
+    
+    # --- INTEGRATED FEATURE ---
+    # Store number of selected vars
+    num_selected_vars <- length(selected_vars_inner)
+    
+    # Robustness check: if no variables are selected, fall back to top 10 from varImp
+    if (length(selected_vars_inner) == 0) {
+        cat(paste0("Warning: No variables selected in fold ", names(outer_folds)[i], ". Falling back to top 10 from varImp.\n"))
+        
+        var_imp_inner <- varImp(elasticnet_model_inner)$importance
+        var_imp_inner <- var_imp_inner[order(var_imp_inner$Overall, decreasing = TRUE), , drop = FALSE]
+        selected_vars_inner <- rownames(var_imp_inner)[1:min(10, nrow(var_imp_inner))]
+        num_selected_vars <- length(selected_vars_inner)
+        
+        # If still zero (e.g., varImp failed), then skip fold
+        if (length(selected_vars_inner) == 0) {
+             cat(paste0("FATAL: varImp also returned 0 variables in fold ", names(outer_folds)[i], ". Skipping fold.\n"))
+             return(data.frame(obs = y_outer_test, prob_higher_PO = NA, prob_lower_PO = NA, fold = names(outer_folds)[i], num_selected = 0))
+        }
+    }
+    # --- END INTEGRATION ---
+    
+    x_outer_train_filtered <- as.data.frame(x_outer_train[, selected_vars_inner, drop = FALSE])
+
+    if (ncol(x_outer_train_filtered) == 0) {
+        cat(paste0("Warning: Filtered training data has zero columns in fold ", names(outer_folds)[i], ". Skipping fold.\n"))
+        return(data.frame(obs = y_outer_test, prob_higher_PO = NA, prob_lower_PO = NA, fold = names(outer_folds)[i], num_selected = num_selected_vars))
+    }
+
+    # 1.3: Inner Base Model Training (on filtered outer_train data)
+    model_specs_inner <- purrr::map(algorithmList_nested, function(alg) {
+        if (is.null(tuneGrids_nested[[alg]])) {
+            caretModelSpec(method = alg)
+        } else {
+            current_tuneGrid <- tuneGrids_nested[[alg]]
+            if (alg == "rf") {
+                # Dynamically cap mtry at the number of *selected* variables
+                max_mtry <- ncol(x_outer_train_filtered)
+                if (max_mtry == 0) max_mtry <- 1
+                current_mtry_values <- current_tuneGrid$mtry
+                capped_mtry <- unique(pmin(current_mtry_values[current_mtry_values > 0], max_mtry))
+                if (length(capped_mtry) == 0) capped_mtry <- 1 # Fallback
+                current_tuneGrid$mtry <- capped_mtry
+            }
+            caretModelSpec(method = alg, tuneGrid = current_tuneGrid)
+        }
+    })
+    
+    names(model_specs_inner) <- algorithmList_nested
+
+    models_inner <- tryCatch({
+        caretList(
+            x = x_outer_train_filtered, y = y_outer_train, 
+            trControl = base_model_ctrl_nested,
+            metric = "ROC", 
+            tuneList = model_specs_inner, 
+            continue_on_fail = TRUE
+        )
+    }, error = function(e) { cat(paste0("Error caretList F", i, ": ", e$message, "\n")); NULL })
+
+    if (is.null(models_inner)) {
+        return(data.frame(obs = y_outer_test, prob_higher_PO = NA, prob_lower_PO = NA, fold = names(outer_folds)[i], num_selected = num_selected_vars))
+    }
+    
+    # Remove any models that failed to build
+    models_inner <- models_inner[!sapply(models_inner, is.null)]
+    if (length(models_inner) == 0) {
+        cat(paste0("Warning: All base models failed in fold ", names(outer_folds)[i], ". Skipping fold.\n"))
+        return(data.frame(obs = y_outer_test, prob_higher_PO = NA, prob_lower_PO = NA, fold = names(outer_folds)[i], num_selected = num_selected_vars))
+    }
+
+    # 1.4: Inner Stacked Model Training (on filtered outer_train data)
+    stack_model_inner <- tryCatch({
+        caretStack(models_inner, method = "glmnet", metric = "ROC",
+                    trControl = tune_ctrl_nested, tuneGrid = elasticnet_grid_nested)
+    }, error = function(e) { cat(paste0("Error caretStack F", i, ": ", e$message, "\n")); NULL })
+
+    if (is.null(stack_model_inner)) {
+        return(data.frame(obs = y_outer_test, prob_higher_PO = NA, prob_lower_PO = NA, fold = names(outer_folds)[i], num_selected = num_selected_vars))
+    }
+    # --- END OF INNER PIPELINE ---
+
+    # 1.5: Evaluate the Inner Pipeline on the Outer Test Set
+    # Check that test set has the variables this pipeline was trained on
+    vars_present_in_test <- intersect(selected_vars_inner, colnames(x_outer_test))
+    if (length(vars_present_in_test) < length(selected_vars_inner)) {
+       cat(paste0("Warning: Vars mismatch F", i, ". Skipping fold.\n"))
+       return(data.frame(obs = y_outer_test, prob_higher_PO = NA, prob_lower_PO = NA, fold = names(outer_folds)[i], num_selected = num_selected_vars))
+    }
+    
+     x_outer_test_filtered <- as.data.frame(x_outer_test[, selected_vars_inner, drop = FALSE])
+     
+     if (ncol(x_outer_test_filtered) == 0) {
+        cat(paste0("Warning: Test data 0 cols F", i, ". Skipping fold.\n"))
+        return(data.frame(obs = y_outer_test, prob_higher_PO = NA, prob_lower_PO = NA, fold = names(outer_folds)[i], num_selected = num_selected_vars))
+     }
+
+    # Get hold-out predictions
+    pred_probs <- tryCatch({ predict(stack_model_inner, newdata = x_outer_test_filtered)
+    }, error = function(e){ cat(paste0("Error predict F", i, ": ", e$message, "\n")); NULL })
+
+     # Parse prediction output (can be list, matrix, etc.)
+     if(is.null(pred_probs)){
+         prob_higher <- NA; prob_lower <- NA
+     } else if(is.list(pred_probs) && all(c("lower_PO", "higher_PO") %in% names(pred_probs))) {
+         prob_higher <- pred_probs$higher_PO; prob_lower <- pred_probs$lower_PO
+     } else if (is.matrix(pred_probs) && ncol(pred_probs) == 2 && all(c("lower_PO", "higher_PO") %in% colnames(pred_probs))) {
+         prob_higher <- pred_probs[, "higher_PO"]; prob_lower <- pred_probs[, "lower_PO"]
+     } else {
+         warning(paste("Unexpected pred format F", i)); prob_higher <- NA; prob_lower <- NA
+     }
+
+    # Assign to result_df only if successful
+    result_df <- data.frame(
+        obs = y_outer_test,
+        prob_higher_PO = prob_higher,
+        prob_lower_PO = prob_lower,
+        fold = names(outer_folds)[i],
+        num_selected = num_selected_vars # <-- ADDED
+    )
+    return(result_df) # Return the final result for this iteration
+} # End foreach loop
+
+cat("\n--- Nested Cross-Validation Complete ---\n")
+
+# --- Calculate UNBIASED PERFORMANCE ESTIMATE ---
+cat("\n=================================================================\n")
+cat("--- FINAL UNBIASED PERFORMANCE METRICS (FROM NESTED CV) ---\n")
+cat("--- THIS IS YOUR 'TRUE', LEAKAGE-FREE MODEL PERFORMANCE ---\n")
+
+# Process results, handling potential errors returned by foreach
+if(inherits(outer_loop_results, "list")){ # Check if foreach returned list (errors or mixed)
+    valid_results_list <- lapply(outer_loop_results, function(res) if(is.data.frame(res) && nrow(res) > 0) res else NULL)
+    outer_loop_results_df <- bind_rows(valid_results_list) # Combine only valid data frames
+} else if(is.data.frame(outer_loop_results)){
+    outer_loop_results_df <- outer_loop_results
+} else {
+    outer_loop_results_df <- data.frame() # Empty df if unexpected result
+}
+outer_loop_results_clean <- na.omit(outer_loop_results_df)
+
+
+if(nrow(outer_loop_results_clean) > 0) {
+  # Create factors first
+  pred_classes_nested_init <- factor(
+      ifelse(outer_loop_results_clean$prob_higher_PO > 0.5, "higher_PO", "lower_PO"),
+      levels = c("lower_PO", "higher_PO")
+  )
+  true_labels_nested_init <- factor(outer_loop_results_clean$obs, levels = c("lower_PO", "higher_PO"))
+
+  # NOW define valid_indices based on non-NA values in BOTH factors
+  valid_indices <- !is.na(pred_classes_nested_init) & !is.na(true_labels_nested_init)
+
+  # Filter using valid_indices
+  pred_classes_nested <- pred_classes_nested_init[valid_indices]
+  true_labels_nested <- true_labels_nested_init[valid_indices]
+  probabilities_nested_clean <- outer_loop_results_clean$prob_higher_PO[valid_indices] # Filter probabilities too
+
+   if(length(pred_classes_nested) > 0 && length(true_labels_nested) > 0){
+      # Calculate and print the final, unbiased Confusion Matrix
+      final_cm_nested <- caret::confusionMatrix(
+          pred_classes_nested,
+          true_labels_nested,
+          positive = "higher_PO"
+      )
+      print(final_cm_nested)
+
+      # Calculate and print the final, unbiased ROC-AUC
+      if(length(levels(true_labels_nested)) == 2 && length(unique(true_labels_nested)) == 2){
+         final_roc_nested <- pROC::roc(
+             response = true_labels_nested,
+             predictor = probabilities_nested_clean, # Use filtered probabilities
+             levels = c("lower_PO", "higher_PO")
+         )
+         cat("\nFinal Unbiased ROC-AUC (from Nested CV):\n")
+         print(pROC::auc(final_roc_nested))
+       } else {
+          cat("\nCannot calculate ROC-AUC: Need observations from both classes in nested CV results.\n")
+       }
+    } else {
+        cat("\nNo valid paired predictions and observations left after removing NAs in nested CV results.\n")
+    }
+} else {
+  cat("\nNo valid results from nested CV outer loop to calculate performance.\n")
+}
+
+# --- NEW BLOCK: DETAILED UNBIASED METRICS REPORT ---
+cat("\n\n=================================================================\n")
+cat("--- DETAILED UNBIASED PERFORMANCE METRICS (FROM PART 1) ---\n")
+
+# We already have:
+#   - pred_classes_nested: Predictions from 0.5 threshold
+#   - true_labels_nested: True observations
+#   - probabilities_nested_clean: Probabilities for 'higher_PO'
+#   - final_roc_nested: The pROC object
+
+# We just need to create the binary observation vector for the Brier score
+obs_binary_nested <- ifelse(true_labels_nested == "higher_PO", 1, 0)
+
+# Use the globally-defined calculate_metrics function
+metrics_part1 <- calculate_metrics(
+    pred_classes = pred_classes_nested,
+    obs_classes = true_labels_nested,
+    prob_higher_PO = probabilities_nested_clean,
+    obs_binary = obs_binary_nested
+)
+
+# Convert the list to a data frame for printing
+metrics_part1_df <- data.frame(
+    Metric = names(metrics_part1),
+    Value = unlist(metrics_part1),
+    row.names = NULL
+)
+
+# Add the ROC-AUC from the pROC object
+metrics_part1_df <- rbind(metrics_part1_df,
+                            data.frame(Metric = "ROC_AUC",
+                                       Value = as.numeric(pROC::auc(final_roc_nested))))
+
+# Format for printing, similar to Part 2
+metrics_part1_formatted <- metrics_part1_df %>%
+    mutate(
+        Value = case_when(
+            # Format CIs differently if they exist
+            Metric %in% c("AccuracyLower", "AccuracyUpper") ~ format(round(Value, 3), nsmall = 3),
+            # Default formatting
+            TRUE ~ format(round(Value, 4), nsmall = 4)
+        )
+    )
+
+print(knitr::kable(metrics_part1_formatted,
+                   caption = "Final Unbiased Performance Metrics (from PART 1 Nested CV)",
+                   align = c('l', 'c')))
+cat("=================================================================\n\n")
+# --- END NEW BLOCK ---
+
+# --- NEW BLOCK: Summary of Selected Variables (from integrace.txt) ---
+cat("\n--- Summary of Selected Variables (from inner elastic net filter) ---\n")
+if("num_selected" %in% names(outer_loop_results_clean)) {
+  
+  num_valid_folds <- length(unique(outer_loop_results_clean$fold))
+  
+  print(summary(outer_loop_results_clean$num_selected))
+  cat(paste("\nMean variables selected across all", num_valid_folds, "valid folds:"), 
+      round(mean(outer_loop_results_clean$num_selected), 2), "\n")
+  
+  # Graph distribution of variable counts
+  p_num_vars <- ggplot(outer_loop_results_clean, aes(x = num_selected)) +
+    geom_histogram(binwidth = 1, fill = "blue", alpha = 0.7) +
+    labs(title = "Distribution of Selected Variables Count (Nested CV Inner Filter)",
+         x = "Number of Variables Selected by Elastic Net",
+         y = "Frequency") +
+    theme_minimal()
+  print(p_num_vars)
+  ggsave("num_selected_vars_distribution.png", p_num_vars, width = 8, height = 6, dpi = 300)
+  
+} else {
+  cat("Column 'num_selected' not found in nested CV results.\n")
+}
+# --- END NEW BLOCK ---
+
+
+# --- Find Optimal Threshold based on Nested CV Holdout Predictions ---
+cat("\n--- Finding Optimal Threshold (Maximizing F1-Score) ---\n")
+holdout_preds <- outer_loop_results_clean
+optimal_threshold_f1 <- 0.5 # Default fallback
+
+if(nrow(holdout_preds) > 0){
+    holdout_preds$obs <- factor(holdout_preds$obs, levels = c("lower_PO", "higher_PO"))
+    if(length(levels(holdout_preds$obs)) == 2 && length(unique(holdout_preds$obs)) == 2) {
+        thresholds <- seq(0.1, 0.9, by = 0.01)
+        f1_scores <- numeric(length(thresholds))
+        
+        for (i in seq_along(thresholds)) {
+            thresh <- thresholds[i]
+            pred_classes_thresh <- factor(
+                ifelse(holdout_preds$prob_higher_PO >= thresh, "higher_PO", "lower_PO"),
+                levels = c("lower_PO", "higher_PO")
+             )
+             # If threshold results in only 1 class, F1 is 0
+             if(length(unique(pred_classes_thresh)) < 2){ f1_scores[i] <- 0; next }
+            
+            cm_thresh <- tryCatch(
+                caret::confusionMatrix(pred_classes_thresh, holdout_preds$obs, positive = "higher_PO"), error = function(e) NULL )
+                
+            if (!is.null(cm_thresh)) {
+                precision <- cm_thresh$byClass["Precision"]; recall <- cm_thresh$byClass["Recall"]
+                if (!is.na(precision) && !is.na(recall) && (precision + recall > 0)) {
+                    f1_scores[i] <- 2 * (precision * recall) / (precision + recall)
+                } else { f1_scores[i] <- 0 }
+            } else { f1_scores[i] <- 0 }
+         }
+        
+        if(any(!is.na(f1_scores)) && any(f1_scores > 0)){
+            optimal_threshold_f1 <- thresholds[which.max(f1_scores)]
+            max_f1 <- max(f1_scores, na.rm=TRUE)
+            cat(paste0("Optimal Threshold for maximizing F1-Score: ", round(optimal_threshold_f1, 2), "\n"))
+            cat(paste0("Maximum F1-Score achieved on holdout set: ", round(max_f1, 4), "\n"))
+             
+            threshold_df <- data.frame(Threshold = thresholds, F1_Score = f1_scores)
+            p_thresh_f1 <- ggplot(threshold_df, aes(x = Threshold, y = F1_Score)) +
+                geom_line(color = "blue") + geom_point(color = "blue") +
+                geom_vline(xintercept = optimal_threshold_f1, linetype = "dashed", color = "red") +
+                 labs(title = "F1-Score vs. Decision Threshold (Based on Nested CV)",
+                     x = "Threshold for Predicting 'higher_PO'", y = "F1-Score") + theme_minimal()
+            print(p_thresh_f1)
+            ggsave("threshold_tuning_f1_nested_cv.png", p_thresh_f1, width = 8, height = 6, dpi=300)
+        } else {
+             cat("\nCould not determine optimal threshold: Max F1 score is 0 or all NA.\n")
+             cat("Using default threshold of 0.5 for subsequent predictions.\n")
+        }
+    } else {
+        cat("\nCannot find optimal threshold: Need observations from both classes.\n")
+        cat("Using default threshold of 0.5.\n")
+    }
+} else {
+  cat("\nCannot find optimal threshold: No valid holdout predictions.\n")
+  cat("Using default threshold of 0.5.\n")
+}
+
+
+# -----------------------------------------------------------------
+# --- PART 2: FINAL MODEL (LEAKAGE-FREE WITH RECIPES/SBF) ---
+# -----------------------------------------------------------------
+# PURPOSE: To train ONE SINGLE, FINAL model on 100% of the data.
+#
+# NOTE: This model is built using a leakage-free pipeline
+# (recipes + sbfControl) so that it can be applied to
+# new, unseen data ('palata_all_T1', 'palata_all_T2').
+# The performance metrics *from this section* (e.g., from
+# 'stack_model_final$ens_model$resample') will be slightly
+# optimistic.
+# TRUST THE METRICS FROM PART 1.
+# -----------------------------------------------------------------
+
+cat("\n\n--- STARTING PART 2: FINAL MODEL (LEAKAGE-FREE WITH RECIPES/SBF) ---\n")
+cat("This part trains ONE set of models on 100% of the data using a leakage-free pipeline.\n")
+cat("This IS the model to be used for final analysis and prediction.\n\n")
+
+# --- STEP 1: Define Preprocessing Recipe ---
+# This recipe will be applied *inside* the CV loops of train/sbf
+set.seed(123)
+preprocessing_recipe <- recipe(PO ~ ., data = gordon_df) %>%
+    step_zv(all_predictors()) %>% # Remove zero-variance predictors
+    step_normalize(all_numeric_predictors()) # Center and scale
+
+# --- STEP 2: Define Tuning Grids ---
+elasticnet_grid <- expand.grid(
+    alpha = seq(0.1, 1, by = 0.1),
+    lambda = c(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1)
+)
+num_predictors_initial <- ncol(gordon_df) - 1
+valid_mtry <- unique(floor(c(2, sqrt(num_predictors_initial))))
+valid_mtry <- valid_mtry[valid_mtry > 0 & valid_mtry <= num_predictors_initial]
+if(length(valid_mtry) == 0) valid_mtry <- 1
+rf_grid <- expand.grid(mtry = valid_mtry)
+xgb_grid <- expand.grid(
+    nrounds = c(50, 100), max_depth = c(2, 4), eta = c(0.1, 0.3),
+    gamma = c(0), colsample_bytree = c(0.8), min_child_weight = c(1), subsample = c(0.8)
+)
+
+# --- STEP 3: Define Controls ---
+set.seed(123)
+# sbfControl (Selection By Filter) defines the *wrapper* for feature selection
+# This will be applied *within* each resample of the base model training
+sbf_ctrl <- sbfControl(
+    functions = caretSBF, # Use caret's built-in filter functions
+    method = "repeatedcv", number = 5, repeats = 5,
+    verbose = FALSE, allowParallel = TRUE
+)
+
+# This is the 'trControl' for the *models inside* the sbf wrapper
+inner_ctrl_sbf_train <- trainControl(
+    method = "repeatedcv", number = 5, repeats = 5,
+    classProbs = TRUE, summaryFunction = twoClassSummary, allowParallel = TRUE,
+    savePredictions = 'final'
+)
+
+# This is the 'trControl' for the glmnet model (which doesn't use sbf)
+inner_ctrl_glmnet <- trainControl(
+    method = "repeatedcv", number = 5, repeats = 5,
+    classProbs = TRUE, summaryFunction = twoClassSummary, allowParallel = TRUE,
+    savePredictions = 'final'
+)
+
+# This is the 'trControl' for the FINAL STACKING MODEL
+outer_ctrl <- trainControl(
+    method = "repeatedcv", number = 10, repeats = 20,
+    classProbs = TRUE, summaryFunction = twoClassSummary, savePredictions = "final"
+)
+
+# --- STEP 4: Train Base Models ---
+# The recipe (preprocessing) and feature selection (sbf)
+# are combined with model training in a leak-free way.
+cat("\n--- Training Base Models (with SBF variable selection) ---\n")
+
+# Model 1: GLMNET (without SBF)
+# Glmnet does its own feature selection, so we don't use sbf.
+# We pass the recipe directly to train().
+set.seed(456)
+model_glmnet_final <- caret::train(
+    preprocessing_recipe, data = gordon_df, method = "glmnet",
+    trControl = inner_ctrl_glmnet, metric = "ROC", tuneGrid = elasticnet_grid
+)
+cat("GLMNET (Base) training complete.\n")
+
+# Model 2: Random Forest (with SBF)
+# sbf() applies the recipe, then sbf_ctrl, then trains the model with inner_ctrl
+set.seed(457)
+model_rf_final_sbf <- caret::sbf(
+    preprocessing_recipe,
+    data = gordon_df,
+    sbfControl = sbf_ctrl,
+    method = "rf",
+    trControl = inner_ctrl_sbf_train,
+    metric = "ROC",
+    tuneGrid = rf_grid
+)
+cat("Random Forest (Base with SBF) training complete.\n")
+
+# Model 3: XGBoost (with SBF)
+set.seed(458)
+model_xgb_final_sbf <- caret::sbf(
+    preprocessing_recipe,
+    data = gordon_df,
+    sbfControl = sbf_ctrl,
+    method = "xgbTree",
+    trControl = inner_ctrl_sbf_train,
+    metric = "ROC",
+    tuneGrid = xgb_grid,
+    verbosity = 0
+)
+cat("XGBoost (Base with SBF) training complete.\n")
+
+# Model 4: PLS (with SBF)
+set.seed(459)
+model_pls_final_sbf <- caret::sbf(
+    preprocessing_recipe,
+    data = gordon_df,
+    sbfControl = sbf_ctrl,
+    method = "pls",
+    trControl = inner_ctrl_sbf_train,
+    metric = "ROC",
+    tuneLength = 10 # Let caret find best ncomp
+)
+cat("PLS (Base with SBF) training complete.\n")
+
+# --- NEW: Model 5: KNN (with SBF) ---
+set.seed(460)
+model_knn_final_sbf <- caret::sbf(
+    preprocessing_recipe,
+    data = gordon_df,
+    sbfControl = sbf_ctrl,
+    method = "knn",
+    trControl = inner_ctrl_sbf_train,
+    metric = "ROC",
+    tuneLength = 10 # Let caret find best k
+)
+cat("KNN (Base with SBF) training complete.\n")
+
+# --- REMOVED Model 6: SVM (with SBF) ---
+# This model was causing persistent kernlab probability errors.
+# Removed for a robust 5-model pipeline.
+
+
+# --- STEP 5: Create Model List and Train Meta-Model ---
+cat("\n--- Training Final Meta-Model (Leakage-Free) ---\n")
+
+# The final tuned models from sbf() are stored in the '$fit' slot
+# --- REMOVED svmRadial ---
+models_final <- list(
+    glmnet = model_glmnet_final,
+    rf = model_rf_final_sbf$fit,
+    xgbTree = model_xgb_final_sbf$fit,
+    pls = model_pls_final_sbf$fit,
+    knn = model_knn_final_sbf$fit
+)
+
+# Robustness check: Ensure all models are valid 'train' objects
+valid_models_for_stack <- all(sapply(models_final, function(m) {
+    !is.null(m) && inherits(m, "train")
+}))
+
+# Debugging and validation
+cat("\n--- Model Type Check ---\n")
+for (model_name in names(models_final)) {
+    model_obj <- models_final[[model_name]]
+    cat(paste("Class of", model_name, "model:", paste(class(model_obj), collapse = ", "), "\n"))
+    cat(paste("Is 'train' object:", inherits(model_obj, "train"), "\n\n"))
+}
+
+if (!valid_models_for_stack) {
+    cat("\nWARNING: Some base models are not valid 'train' objects:\n")
+    # Attempt to fix or remove invalid models
+    for (model_name in names(models_final)) {
+        model_obj <- models_final[[model_name]]
+        if (is.null(model_obj) || !inherits(model_obj, "train")) {
+            cat(paste(" -", model_name, "is invalid\n"))
+            
+            # For SBF models, check if $fit exists and is valid (this was done above, but as a double check)
+            if (model_name != "glmnet") {
+                sbf_obj <- switch(model_name,
+                                  rf = model_rf_final_sbf,
+                                  xgbTree = model_xgb_final_sbf,
+                                  pls = model_pls_final_sbf,
+                                  knn = model_knn_final_sbf
+                )
+                if (!is.null(sbf_obj$fit) && inherits(sbf_obj$fit, "train")) {
+                    cat(paste("   But $fit exists and is valid - using it\n"))
+                    models_final[[model_name]] <- sbf_obj$fit
+                } else {
+                    cat(paste("   $fit is also invalid - this model will be excluded\n"))
+                    models_final[[model_name]] <- NULL
+                }
+            }
+        }
+    }
+    # Update validity check after fixes
+    models_final <- models_final[!sapply(models_final, is.null)] # Remove NULLs
+    valid_models_for_stack <- all(sapply(models_final, function(m) {
+        !is.null(m) && inherits(m, "train")
+    })) && length(models_final) >= 2
+}
+
+stack_model_final <- NULL
+if (valid_models_for_stack) {
+    cat(paste("\nProceeding with stacking using", length(models_final), "valid models:", paste(names(models_final), collapse = ", "), "\n"))
+    
+    set.seed(460)
+    # Train the meta-model (a glmnet) on the
+    # out-of-fold predictions from the base models
+    stack_model_final <- tryCatch({
+        caretStack(
+            models_final,
+            method = "glmnet",
+            metric = "ROC",
+            trControl = outer_ctrl, # Use the big CV for the stack
+            tuneGrid = elasticnet_grid
+        )
+    }, error = function(e) {
+        cat("\nERROR IN STACK MODEL TRAINING:", e$message, "\n")
+        
+        # Fallback: Try with simpler configuration
+        cat("Attempting fallback with simpler configuration...\n")
+        tryCatch({
+             simpler_ctrl <- trainControl(
+                method = "cv", number = 5,
+                classProbs = TRUE, summaryFunction = twoClassSummary
+            )
+            caretStack(
+                models_final,
+                 method = "glmnet", 
+                metric = "ROC",
+                trControl = simpler_ctrl,
+                tuneLength = 3
+            )
+        }, error = function(e2) {
+             cat("Fallback also failed:", e2$message, "\n")
+            NULL
+        })
+    })
+    
+    if (!is.null(stack_model_final)) {
+        cat("\n--- METHODOLOGICALLY CLEAN MODEL SUCCESSFULLY TRAINED ---\n")
+        print(stack_model_final)
+    } else {
+        cat("\nStack model training failed even with fallback.\n")
+    }
+} else {
+    cat("\nCRITICAL ERROR: Not enough valid models for stacking. Need at least 2 valid 'train' objects.\n")
+    cat("Available models:", paste(names(models_final)[sapply(models_final, function(m) !is.null(m) && inherits(m, "train"))], collapse = ", "), "\n")
+}
+
+
+# --- STEP 6 (REPLACED): Comprehensive Model Metrics ---
+# This block uses the internal resampling predictions (from savePredictions='final')
+# to compare the performance of the base learners and the stack.
+# Note: These metrics are from resampling the *training data* and are expected
+# to be slightly optimistic. The "true" performance is from PART 1.
+
+if(!is.null(stack_model_final)){
+    cat("\n=== Detailed Model Performance Comparison ===\n")
+    
+    # --- NEW: Enhanced calculate_metrics function (from integrace.txt) ---
+    calculate_metrics <- function(pred_classes, obs_classes, prob_higher_PO, obs_binary) {
+      levels_vec <- c("lower_PO", "higher_PO")
+      
+      pred_classes_factor <- factor(pred_classes, levels = levels_vec)
+      obs_classes_factor <- factor(obs_classes, levels = levels_vec)
+      
+      # Check if we have enough data for confusionMatrix
+      if (length(levels(pred_classes_factor)) < 2 || length(levels(obs_classes_factor)) < 2 || 
+          length(unique(na.omit(pred_classes_factor))) < 2 || length(unique(na.omit(obs_classes_factor))) < 2) {
+        
+        warning("Cannot calculate confusion matrix metrics: data has less than 2 classes after NA removal.")
+        return(list(
+          Accuracy = NA, AccuracyLower = NA, AccuracyUpper = NA, Kappa = NA,
+          Balanced_Accuracy = NA, Precision = NA, Recall = NA, F1 = NA,
+          Sensitivity = NA, Specificity = NA, Brier = NA
+        ))
+      }
+      
+      cm <- tryCatch(
+        caret::confusionMatrix(pred_classes_factor, obs_classes_factor, positive = "higher_PO"),
+        error = function(e) { warning(e$message); NULL }
+      )
+      
+      if(is.null(cm)) {
+         return(list(Accuracy = NA, AccuracyLower = NA, AccuracyUpper = NA, Kappa = NA,
+          Balanced_Accuracy = NA, Precision = NA, Recall = NA, F1 = NA,
+          Sensitivity = NA, Specificity = NA, Brier = NA))
+      }
+    
+      precision <- cm$byClass["Pos Pred Value"]
+      recall <- cm$byClass["Recall"]
+      # Prevent division by zero if precision or recall are 0
+      if (is.na(precision) || is.na(recall) || (precision + recall == 0)) {
+        f1 <- NA
+      } else {
+        f1 <- 2 * (precision * recall) / (precision + recall)
+      }
+      
+      # Brier score
+      brier_score <- tryCatch({
+        ModelMetrics::brier(obs_binary, prob_higher_PO)
+      }, error = function(e) NA)
+      
+      # Return all metrics
+      return(list(
+        Accuracy = cm$overall["Accuracy"],
+        AccuracyLower = cm$overall["AccuracyLower"],
+        AccuracyUpper = cm$overall["AccuracyUpper"],
+        Kappa = cm$overall["Kappa"],
+        Balanced_Accuracy = cm$byClass["Balanced Accuracy"],
+        Precision = precision,
+        Recall = recall,
+        F1 = f1,
+        Sensitivity = cm$byClass["Sensitivity"],
+        Specificity = cm$byClass["Specificity"],
+        Brier = brier_score
+      ))
+    }
+    # --- END: Enhanced calculate_metrics function ---
+
+    
+    # --- NEW: Enhanced model_metrics data frame ---
+    model_metrics <- data.frame(
+      Model = character(),
+      ROC = numeric(),
+      Accuracy = numeric(),
+      AccuracyLower = numeric(),
+      AccuracyUpper = numeric(),
+      Kappa = numeric(),
+      Balanced_Accuracy = numeric(),
+      Precision = numeric(),
+      Recall = numeric(),
+      F1 = numeric(),
+      Sensitivity = numeric(),
+      Specificity = numeric(),
+      Brier = numeric(),
+      stringsAsFactors = FALSE
+    )
+    
+    levels_vec <- c("lower_PO", "higher_PO") # Ensure levels are set
+     
+    # --- Metrics for Base Models ---
+    for (model_name in names(models_final)) {
+      model_preds <- models_final[[model_name]]$pred
+      best_tune <- models_final[[model_name]]$bestTune
+      
+      if (is.null(model_preds) || nrow(model_preds) == 0) {
+          cat(paste("Skipping metrics for", model_name, "- no predictions found.\n"))
+          next
+      }
+      
+      # Filter predictions by bestTune
+      if (!is.null(best_tune) && nrow(best_tune) > 0) {
+        for (param in names(best_tune)) {
+          if(param %in% colnames(model_preds)) {
+            # Use merge for safe joining, handles numeric precision issues
+            model_preds <- merge(model_preds, best_tune, by = names(best_tune))
+          }
+        }
+      }
+      
+      if (nrow(model_preds) == 0) {
+          cat(paste("Skipping metrics for", model_name, "- no predictions left after filtering by bestTune.\n"))
+          next
+      }
+      
+      # Ensure factors are at correct levels for ROC calculation
+      obs_for_roc <- ifelse(model_preds$obs == "higher_PO", 1, 0)
+      
+      if (any(is.na(model_preds$higher_PO))) {
+        message(paste0("Warning: NA probabilities found for model '", model_name, "'. Skipping ROC calculation for this model."))
+        roc <- NA
+      } else {
+        roc <- tryCatch(
+            ModelMetrics::auc(obs_for_roc, model_preds$higher_PO),
+            error = function(e) NA
+         )
+      }
+      
+      metrics <- calculate_metrics(
+        model_preds$pred,
+        model_preds$obs,
+        model_preds$higher_PO,
+        ifelse(model_preds$obs == "higher_PO", 1, 0)
+      )
+      
+      # --- NEW: Add enhanced metrics to data frame ---
+      model_metrics <- rbind(model_metrics, data.frame(
+         Model = model_name,
+        ROC = roc,
+        Accuracy = metrics$Accuracy,
+        AccuracyLower = metrics$AccuracyLower,
+        AccuracyUpper = metrics$AccuracyUpper,
+        Kappa = metrics$Kappa,
+        Balanced_Accuracy = metrics$Balanced_Accuracy,
+        Precision = metrics$Precision,
+        Recall = metrics$Recall,
+        F1 = metrics$F1,
+        Sensitivity = metrics$Sensitivity,
+        Specificity = metrics$Specificity,
+        Brier = metrics$Brier,
+         stringsAsFactors = FALSE
+      ))
+    }
+    
+    # --- Metrics for Stacked Model ---
+    stack_preds_final <- stack_model_final$ens_model$pred 
+    
+    if (!is.null(stack_model_final$ens_model$bestTune)) {
+      for (param in names(stack_model_final$ens_model$bestTune)) {
+        if(param %in% colnames(stack_preds_final)) { # Check if parameter column exists
+          stack_preds_final <- stack_preds_final[stack_preds_final[[param]] == stack_model_final$ens_model$bestTune[[param]], ]
+         }
+      }
+    }
+    
+    stack_roc <- tryCatch(
+        ModelMetrics::auc(ifelse(stack_preds_final$obs == "higher_PO", 1, 0), stack_preds_final$higher_PO),
+        error = function(e) NA
+    )
+    
+    stack_metrics <- calculate_metrics(
+      stack_preds_final$pred,
+      stack_preds_final$obs,
+      stack_preds_final$higher_PO,
+      ifelse(stack_preds_final$obs == "higher_PO", 1, 0)
+    )
+    
+    # --- NEW: Add enhanced metrics to data frame ---
+    model_metrics <- rbind(model_metrics, data.frame(
+      Model = "Stacked",
+      ROC = stack_roc,
+      Accuracy = stack_metrics$Accuracy,
+      AccuracyLower = stack_metrics$AccuracyLower,
+      AccuracyUpper = stack_metrics$AccuracyUpper,
+      Kappa = stack_metrics$Kappa,
+      Balanced_Accuracy = stack_metrics$Balanced_Accuracy,
+      Precision = stack_metrics$Precision,
+      Recall = stack_metrics$Recall,
+      F1 = stack_metrics$F1,
+      Sensitivity = stack_metrics$Sensitivity,
+      Specificity = stack_metrics$Specificity,
+      Brier = stack_metrics$Brier,
+      stringsAsFactors = FALSE
+    ))
+    
+    # --- NEW: Formatted Kable Table (from integrace.txt) ---
+    cat("\n--- Performance Metrics Comparison (Formatted Table) ---\n")
+    print_metrics_formatted <- model_metrics %>%
+      mutate(
+        # Handle NAs in formatting
+        Accuracy_CI = ifelse(is.na(Accuracy), "NA",
+          paste0(
+            format(round(Accuracy, 3), nsmall = 3), " [", 
+            format(round(AccuracyLower, 3), nsmall = 3), ", ", 
+            format(round(AccuracyUpper, 3), nsmall = 3), "]"
+          )
+        ),
+        Balanced_Accuracy = format(round(Balanced_Accuracy, 3), nsmall = 3),
+        Kappa = format(round(Kappa, 3), nsmall = 3),
+        Sensitivity = format(round(Sensitivity, 3), nsmall = 3),
+        Specificity = format(round(Specificity, 3), nsmall = 3),
+        ROC = format(round(ROC, 3), nsmall = 3),
+        Brier = format(round(Brier, 3), nsmall = 3)
+      ) %>%
+      select(
+        Model, 
+        ROC,
+        `Balanced Acc` = Balanced_Accuracy, 
+        `Accuracy [95% CI]` = Accuracy_CI, 
+        `Kappa`, 
+        `Sensitivity`, 
+        `Specificity`,
+        `Brier`
+      ) %>%
+      arrange(desc(ROC))
+    
+    print(knitr::kable(print_metrics_formatted,
+                       caption = "Comparative Model Performance Metrics (from PART 2 Resamples)",
+                       align = c('l', rep('c', ncol(print_metrics_formatted)-1))))
+    # --- END: Formatted Kable Table ---
+
+    
+    # --- Plot of Model Performance Comparison ---
+    cat("\n--- Visual Performance Comparison (ROC, Accuracy, etc.) ---\n")
+    metrics_long <- model_metrics %>%
+      tidyr::pivot_longer(cols = -Model, names_to = "Metric", values_to = "Value") %>%
+      # --- NEW: Updated metrics for plot ---
+      filter(Metric %in% c("ROC", "Balanced_Accuracy", "Kappa", "F1", "Brier")) 
+    
+    p_metrics_comp <- ggplot(metrics_long, aes(x = Model, y = Value, fill = Model)) + 
+       geom_bar(stat = "identity", position = "dodge") +
+      facet_wrap(~Metric, scales = "free_y") +
+      theme_minimal() +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+      labs(title = "Model Performance Comparison (from PART 2 Resamples)",
+           y = "Score", x = "Model") +
+      scale_fill_brewer(palette = "Set1")
+    print(p_metrics_comp)
+    ggsave("model_performance_comparison.png", p_metrics_comp, width = 12, height = 8, dpi = 300)
+    
+    # --- New Plot: Model Brier Score Comparison ---
+    cat("\n--- New Plot: Model Brier Score Comparison ---\n")
+    p_brier_score <- ggplot(model_metrics, aes(x = reorder(Model, Brier), y = Brier, fill = Model)) +
+      geom_col(show.legend = FALSE) +
+      coord_flip() +
+      labs(title = "Model Brier Score Comparison (from PART 2 Resamples)", x = "Model", y = "Brier Score (lower is better)") +
+      theme_minimal() +
+      scale_fill_brewer(palette = "Set1")
+    print(p_brier_score)
+    ggsave("model_brier_score_comparison.png", p_brier_score, width = 9, height = 6, dpi = 300)
+    
+    
+    cat("\n=== Detailed Classifier Reports (from PART 2 Resamples) ===\n")
+    for (model_name in names(models_final)) {
+      cat("\n---", model_name, "Classifier Report ---\n")
+      model_preds <- models_final[[model_name]]$pred
+      best_tune <- models_final[[model_name]]$bestTune
+      
+      if (!is.null(best_tune)) {
+         for (param in names(best_tune)) {
+          if(param %in% colnames(model_preds)) {
+            model_preds <- merge(model_preds, best_tune, by = names(best_tune))
+          }
+        }
+      }
+      
+      # Ensure enough data for confusion matrix after filtering and handling NAs
+      if (nrow(model_preds) > 0 && sum(!is.na(model_preds$pred)) > 0) {
+         cm <- tryCatch(
+            caret::confusionMatrix(factor(model_preds$pred, levels = levels_vec),
+                                     factor(model_preds$obs, levels = levels_vec),
+                                     positive = "higher_PO"),
+            error = function(e) NULL
+         )
+         
+        brier_val <- tryCatch(
+          ModelMetrics::brier(ifelse(model_preds$obs == "higher_PO", 1, 0), model_preds$higher_PO),
+          error = function(e) NA
+        )
+        
+        # --- NEW: Print full CM object ---
+        if(!is.null(cm)) {
+            print(cm)
+        } else {
+            cat("Could not generate confusion matrix (e.g., single class predicted).\n")
+        }
+        cat(paste("\nBrier Score:", round(brier_val, 3), "\n"))
+        # --- END: Print full CM object ---
+
+      } else {
+        cat("Not enough valid prediction data for this model to generate a report.\n")
+      }
+    }
+    
+    cat("\n--- Stacked Model Classifier Report ---\n")
+    stack_cm <- tryCatch(
+        caret::confusionMatrix(factor(stack_preds_final$pred, levels = levels_vec),
+                                         factor(stack_preds_final$obs, levels = levels_vec),
+                                         positive = "higher_PO"),
+        error = function(e) NULL
+    )
+    
+    brier_val_stack <- tryCatch(
+      ModelMetrics::brier(ifelse(stack_preds_final$obs == "higher_PO", 1, 0), stack_preds_final$higher_PO),
+      error = function(e) NA
+    )
+
+    # --- NEW: Print full CM object ---
+    if(!is.null(stack_cm)) {
+        print(stack_cm)
+    } else {
+        cat("Could not generate confusion matrix for stacked model.\n")
+    }
+    cat(paste("\nBrier Score:", round(brier_val_stack, 3), "\n"))
+    # --- END: Print full CM object ---
+
+    
+    # --- STEP 7a: Calibrate Probabilities ---
+    cat("\n--- Implementing Calibration Improvements (for Stacked Model) ---\n")
+    if ("higher_PO" %in% names(stack_preds_final)){
+        # Calibration plots
+        cal_obj_highres_final <- caret::calibration(obs ~ higher_PO, data = stack_preds_final, class = "higher_PO", cuts = 20)
+        p_calib_highres_final <- ggplot(cal_obj_highres_final$data, aes(midpoint, Percent)) +
+            geom_line(color = "blue") + geom_point(color = "blue") + geom_abline(slope = 1, linetype = "dashed") +
+            labs(title="Calibration Plot (Leakage-Free Stacked Model)", x="Midpoint", y="Percent") + theme_minimal()
+        print(p_calib_highres_final)
+         ggsave("calibration_plot_leakfree_model.png", p_calib_highres_final, width = 8, height = 6, dpi = 300)
+
+        # Fit calibration model (Platt Scaling)
+        stack_preds_final$obs_binary <- ifelse(stack_preds_final$obs == "higher_PO", 1, 0)
+        if(length(unique(stack_preds_final$obs_binary[!is.na(stack_preds_final$obs_binary)])) > 1){
+            calibration_model_final <- tryCatch({ 
+                glm(obs_binary ~ higher_PO, data = stack_preds_final, family = binomial)
+             }, error = function(e){ 
+                message("Error: ", e$message)
+                NULL 
+            })
+        } else {
+            cat("Calibration skipped: No variability in observed outcomes.\n")
+            calibration_model_final <- NULL
+         }
+
+        if (!is.null(calibration_model_final)) {
+            saveRDS(calibration_model_final, "probability_calibrator_glm_leakfree.rds")
+            stack_preds_final$calibrated_prob <- predict(calibration_model_final, newdata = stack_preds_final, type = "response")
+            # Calibration adjustment plot
+            p_calib_comparison_final <- ggplot(stack_preds_final, aes(x = higher_PO, y = calibrated_prob)) +
+                 geom_point(alpha=0.5) + geom_abline(slope=1, linetype="dashed") +
+                labs(title="Calibration Adjustment (Leakage-Free Stacked Model)", x="Original Prob", y="Calibrated Prob") + theme_minimal()
+            print(p_calib_comparison_final)
+            ggsave("calibration_adjustment_leakfree.png", p_calib_comparison_final, width = 8, height = 6, dpi = 300)
+        } else {
+            cat("Calibration model fitting failed or skipped.\n")
+             stack_preds_final$calibrated_prob <- stack_preds_final$higher_PO
+        }
+    } else {
+        cat("Skipping Calibration: Missing 'higher_PO' column.\n")
+    }
+
+    # --- STEP 7b: Base Learner Importance (from Stack) ---
+    cat("\n--- Base Learner Importance (from Stacked Model) ---\n")
+    if (!is.null(stack_model_final) && !is.null(stack_model_final$ens_model) && inherits(stack_model_final$ens_model$finalModel, "glmnet")) {
+         glmnet_coefs_final <- tryCatch({ 
+             coef(stack_model_final$ens_model$finalModel, s = stack_model_final$ens_model$bestTune$lambda) 
+         }, error = function(e) { 
+             message(e$message)
+             NULL 
+         })
+         if (!is.null(glmnet_coefs_final)) {
+              base_model_coefs_df <- as.data.frame(as.matrix(glmnet_coefs_final)) %>% tibble::rownames_to_column("Base_Model_Feature")
+             coef_col_name <- setdiff(names(base_model_coefs_df), "Base_Model_Feature")[1]
+              if (!is.null(coef_col_name)) {
+                  base_learner_importance <- base_model_coefs_df %>% 
+                      filter(Base_Model_Feature != "(Intercept)") %>%
+                      mutate(
+                         Model_Name = sub("^[^.]*\\.", "", Base_Model_Feature), # Clean up feature name
+                         Coefficient = !!sym(coef_col_name)
+                      ) %>%
+                      select(Model_Name, Coefficient) %>%
+                       filter(Model_Name %in% names(models_final)) %>% # Keep only our models
+                      mutate(Absolute_Importance = abs(Coefficient)) %>% 
+                      arrange(desc(Absolute_Importance))
+
+                  if(nrow(base_learner_importance)>0) {
+                     print(knitr::kable(base_learner_importance[, c("Model_Name", "Absolute_Importance")], caption="Base Learner Importance in Stack"))
+                  } else {
+                      cat("No valid base learner coefficients found after parsing.\n")
+                  }
+             } else { 
+                  cat("Could not identify coefficient column name.\n")
+              }
+         } else { 
+             cat("Could not extract coefficients from meta-model.\n")
+         }
+     } else { 
+         cat("Meta-model not glmnet or unavailable.\n") 
+     }
+
+    # --------------------------------------------------------------------------------
+    # --- STEP 7c: NATIVE IMPORTANCE PLOTS ---
+    # --------------------------------------------------------------------------------
+    cat("\n--- Native Variable Importance Analysis ---\n")
+    
+    # Helper function to safely get varImp from 'train' or 'sbf' objects
+    safe_varImp_native <- function(model_obj) {
+      # Get the final 'train' object, whether it's standalone or inside sbf$fit
+      final_model <- if (inherits(model_obj, "sbf")) model_obj$fit else model_obj
+      
+      if (!inherits(final_model, "train")) {
+        message(paste("Object is not a 'train' object after extraction:", class(final_model)[1]))
+        return(NULL)
+      }
+      tryCatch({
+        imp_result <- varImp(final_model, scale = FALSE)
+        if (is.null(imp_result) || is.null(imp_result$importance)) {
+            message(paste("varImp returned NULL or no importance df for", final_model$method))
+            return(NULL)
+        }
+        imp_data <- imp_result$importance
+        # Handle different structures of importance data (e.g., Overall vs. class-specific)
+        imp_col_name <- if ("Overall" %in% names(imp_data)) "Overall" else names(imp_data)[1]
+        if (is.null(imp_col_name)) return(NULL)
+
+         imp_df <- imp_data %>%
+            select(Importance = all_of(imp_col_name)) %>%
+            tibble::rownames_to_column("Variable")
+        return(imp_df)
+      }, error = function(e) {
+        message(paste("Error in safe_varImp_native for", final_model$method, ":", e$message))
+        return(NULL)
+      })
+    }
+
+    # --- Calculate Native Importance for Each Model ---
+    native_results_list <- list()
+    for (model_name in names(models_final)) { 
+        message(paste0("Calculating native importance for: ", model_name, "... "))
+        
+        # We must pass the *original* SBF objects to varImp for SBF models,
+        # as varImp(sbf_object) knows to use sbf_object$fit.
+        # For glmnet, we pass the 'train' object.
+        current_obj_for_vi <- switch(model_name,
+                                     glmnet = model_glmnet_final,
+                                     rf = model_rf_final_sbf,
+                                     xgbTree = model_xgb_final_sbf,
+                                     pls = model_pls_final_sbf,
+                                     knn = model_knn_final_sbf,
+                                     NULL)
+        
+        if (!is.null(current_obj_for_vi)) {
+            imp_df <- safe_varImp_native(current_obj_for_vi)
+
+            if (!is.null(imp_df) && nrow(imp_df) > 0) {
+                # Normalize importance 0-1 for comparison
+                max_imp <- max(imp_df$Importance, na.rm = TRUE)
+                 min_imp <- min(imp_df$Importance, na.rm = TRUE)
+                if (is.infinite(max_imp) || is.infinite(min_imp) || max_imp == min_imp || is.na(max_imp) || is.na(min_imp)) {
+                     imp_df$Relative_Importance <- 0
+                } else {
+                     imp_df$Relative_Importance <- (imp_df$Importance - min_imp) / (max_imp - min_imp)
+                }
+                 native_results_list[[model_name]] <- imp_df %>% mutate(Model = model_name)
+                message("Success.")
+            } else { 
+                message(paste("Failed for", model_name))
+            }
+        } else { 
+             message(paste("Object not found for VI:", model_name))
+        }
+    }
+    native_results <- bind_rows(native_results_list)
+
+    # --- PLOT 1: Feature Inclusion Frequency (Native Importance) ---
+    cat("\n--- Plot: Feature Inclusion Frequency Across Top Models (Native Importance) ---\n")
+    if (nrow(native_results) > 0) {
+        top_N_native <- 5
+        feature_frequency_native <- native_results %>% 
+            filter(!is.na(Relative_Importance)) %>% 
+             group_by(Model) %>% 
+            arrange(desc(Relative_Importance)) %>% 
+            slice_head(n = top_N_native) %>% 
+            ungroup() %>%
+            group_by(Variable) %>% 
+            summarise( 
+                Frequency_in_Top_N = n(), 
+                 Models_Contributing = paste(sort(unique(Model)), collapse = ", ") 
+            )
+        
+        avg_norm_importance_native_all <- native_results %>% 
+            filter(!is.na(Relative_Importance)) %>% 
+            group_by(Variable) %>% 
+            summarise(Avg_Normalized_Importance = mean(Relative_Importance, na.rm = TRUE))
+         
+        robust_native_summary <- left_join(avg_norm_importance_native_all, feature_frequency_native, by = "Variable") %>% 
+            replace_na(list(Frequency_in_Top_N = 0)) %>%
+            arrange(desc(Frequency_in_Top_N), desc(Avg_Normalized_Importance))
+        
+        plot_data_freq_native <- robust_native_summary %>% filter(Frequency_in_Top_N > 0)
+        if(nrow(plot_data_freq_native) > 0){
+           p_freq_native <- ggplot(plot_data_freq_native, aes(x=reorder(Variable, Avg_Normalized_Importance), y=Frequency_in_Top_N, fill=Avg_Normalized_Importance)) + 
+               geom_bar(stat="identity") + coord_flip() + 
+               labs(title=paste("Freq Features Top",top_N_native,"(Native Importance)"), 
+                    subtitle = "Variables ordered by Average Normalized Native Importance",
+                    x="Variable", y=paste("N Models Top", top_N_native)) + 
+               scale_fill_viridis_c(option="plasma", name="Avg Norm Imp") + theme_minimal() +
+               theme(plot.title.position = "plot")
+           print(p_freq_native)
+           ggsave("feature_inclusion_frequency_native.png", p_freq_native, width=9, height=7, dpi=300)
+        } else {
+            cat("No features appeared in the top N for any model, no plot generated.\n")
+         }
+    } else {
+        cat("No native importance data available to plot inclusion frequency.\n")
+    }
+
+    # --- PLOT 2: Normalized Average Native Importance with Range ---
+    cat("\n--- Normalized Average Native Importance with Range ---\n")
+    if (nrow(native_results) > 0) {
+        native_summary_for_lines <- native_results %>% 
+            filter(!is.na(Relative_Importance)) %>% 
+            group_by(Variable) %>% 
+            summarise( 
+                Avg_Normalized_Importance = mean(Relative_Importance, na.rm=TRUE),
+                Min_Normalized_Importance = min(Relative_Importance, na.rm=TRUE), 
+                Max_Normalized_Importance = max(Relative_Importance, na.rm=TRUE) 
+            ) %>% 
+            arrange(desc(Avg_Normalized_Importance))
+         
+        p_line_plot_native <- ggplot(native_summary_for_lines, aes(x=reorder(Variable, Avg_Normalized_Importance), y=Avg_Normalized_Importance)) + 
+            geom_point(size=3, color="black") + 
+            geom_errorbar(aes(ymin=Min_Normalized_Importance, ymax=Max_Normalized_Importance), width=0.2, color="black", linewidth=0.5) + 
+            coord_flip() + 
+            labs(title="Feature Importance with Range (Normalized Native Importance)",
+                 subtitle="Points show average normalized native importance, lines show min-max range across models.", 
+                 x="Variable", y="Normalized Native Importance") + 
+            scale_y_continuous(labels=scales::percent) + theme_minimal() + 
+            theme(
+                plot.title.position = "plot", 
+                axis.text.y=element_text(face="bold"), 
+                panel.grid.major.y=element_blank()
+            )
+        print(p_line_plot_native)
+        ggsave("normalized_average_importance_range_plot_native.png", p_line_plot_native, width=9, height=7, dpi=300)
+    } else {
+        cat("No native importance data available to plot Normalized Average Native Importance with Range.\n")
+    }
+
+    # --- REPLACED PLOT 3 (Corrected): Top Features by True Average Normalized Native Importance ---
+    cat("\n--- Plot: Top Features by TRUE Average Normalized Native Importance (Corrected) ---\n")
+    
+    if (nrow(native_results) > 0) {
+        # Get all unique variables and models
+        all_vars <- unique(native_results$Variable)
+        all_models <- unique(native_results$Model)
+        
+        # Create a "dense" data frame.
+        # This forces a row for EVERY variable and EVERY model.
+        # If a combination doesn't exist (e.g., 'L' for 'rf'),
+        # it fills 'Relative_Importance' with 0.
+        dense_native_results <- native_results %>%
+            filter(!is.na(Relative_Importance)) %>% # Start with valid results
+            tidyr::complete(Variable = all_vars, 
+                            Model = all_models, 
+                            fill = list(Relative_Importance = 0)) # Use 0, not default NA
+
+        # Now, calculate the mean from the DENSE data
+        agg_imp_native_corrected <- dense_native_results %>% 
+            group_by(Variable) %>%
+            # This mean() is now a true average across all models
+            summarise(Mean_Relative_Importance = mean(Relative_Importance, na.rm=TRUE)) %>% 
+            arrange(desc(Mean_Relative_Importance)) %>% 
+            head(15)
+        
+        p_agg_native_corrected <- ggplot(agg_imp_native_corrected, aes(x=reorder(Variable, Mean_Relative_Importance), y=Mean_Relative_Importance)) + 
+            geom_col(fill="darkorange") + 
+            coord_flip() + 
+            labs(title="Top Features by Average Normalized Native Importance (Across All Models)",
+                 subtitle="Importance of 0 assigned to models not using the feature",
+                 x="Variable", y="Average Normalized Native Importance") + 
+            theme_minimal() + 
+            theme(plot.title.position = "plot")
+        
+        print(p_agg_native_corrected)
+        ggsave("varimp_native_normalized_aggregate_CORRECTED.png", p_agg_native_corrected, width=9, height=7, dpi=300)
+    } else {
+        cat("No native importance data available for plotting the aggregate native importance plot.\n")
+    }
+    # --- END REPLACED PLOT 3 ---
+
+    # --- PLOT 4: Top 4 Normalized Native Importance by Model ---
+    cat("\n--- Plot: Top 4 Normalized Native Importance by Model ---\n")
+    if (nrow(native_results) > 0) {
+        top_4_native_results <- native_results %>% 
+            filter(!is.na(Relative_Importance)) %>% 
+            group_by(Model) %>% 
+            arrange(desc(Relative_Importance)) %>% 
+            slice_head(n = 4) %>% 
+            ungroup() %>% 
+             filter(!is.na(Model))
+        
+        p_model_native <- ggplot(top_4_native_results, aes(x = reorder(Variable, Relative_Importance), y = Relative_Importance)) +
+            geom_col(aes(fill = Model)) +
+            facet_wrap(~Model, scales = "free_y", ncol = 2) +
+            coord_flip() +
+            labs(title = "Top 4 Normalized Native Importance by Model",
+                 x = "Variable",
+                 y = "Normalized Native Importance") +
+            scale_fill_viridis_d(name = "Model") +
+            theme_minimal() +
+            theme(legend.position = "bottom",
+                   plot.title.position = "plot")
+        
+        print(p_model_native)
+        ggsave("varimp_native_normalized_by_model.png", p_model_native, width = 12, height = 8, dpi = 300)
+    } else {
+        cat("No native importance data available for plotting the top 4 native importance by model plot.\n")
+    }
+    # --- End of Integrated VI Section ---
+
+
+    # --- STEP 8a: Apply STACKED ENSEMBLE Model to New Data (T1) ---
+     cat("\n\n--- Applying STACKED ENSEMBLE Model to palata_all_T1 Dataset ---\n")
+    
+    # Check that new data has all original predictors
+    original_predictors <- setdiff(names(gordon_df), "PO")
+    missing_in_T1 <- setdiff(original_predictors, names(palata_all_T1))
+    if (length(missing_in_T1) > 0) stop(paste("Missing predictors in T1:", paste(missing_in_T1, collapse=", ")))
+
+    # Predict using the final stack.
+    # The model will return probabilities by default since it was
+    # trained with classProbs = TRUE.
+    # --- NO type = "prob" here for predict.caretStack ---
+    palata_T1_pred_probs <- predict(stack_model_final, newdata = palata_all_T1)
+    
+    # Apply calibration
+    palata_T1_calibrated_probs_vector <- palata_T1_pred_probs$higher_PO
+    if (!is.null(calibration_model_final)) {
+        palata_T1_calibrated_probs_vector <- predict(calibration_model_final, 
+                                                    newdata = data.frame(higher_PO = palata_T1_pred_probs$higher_PO), 
+                                                   type = "response")
+    } else { 
+        cat("Using uncalibrated probabilities for T1.\n") 
+    }
+    
+    # Apply optimal threshold found in PART 1
+     results_T1 <- data.frame( 
+        SampleID = rownames(palata_all_T1),
+        Probability_lower_PO = 1 - palata_T1_calibrated_probs_vector,
+        Probability_higher_PO = palata_T1_calibrated_probs_vector,
+        Predicted_Class = factor( 
+            ifelse(palata_T1_calibrated_probs_vector >= optimal_threshold_f1, "higher_PO", "lower_PO"), 
+            levels = c("lower_PO", "higher_PO")
+        ),
+        stringsAsFactors = FALSE 
+     ) %>%
+    mutate( 
+        Certainty = case_when( 
+            Predicted_Class == "higher_PO" ~ Probability_higher_PO / (Probability_lower_PO + 1e-9),
+            Predicted_Class == "lower_PO" ~ Probability_lower_PO / (Probability_higher_PO + 1e-9), 
+            TRUE ~ NA_real_ 
+        ) 
+    )
+    
+    write.csv(results_T1, "palata_all_T1_predictions_STACKED_calibrated.csv", row.names = FALSE)
+    cat("\nStacked model predictions for T1 saved.\n")
+
+    # --- Capture Stacked T1 results for plotting ---
+    stack_results_T1 <- results_T1 %>%
+        mutate(Model = "Stacked", # This is the *uncalibrated* stack for comparison
+               Dataset = "Predicted (Palata T1)") %>%
+        # Overwrite probs with uncalibrated for the aggregate plot
+        select(-Probability_lower_PO, -Probability_higher_PO, -Predicted_Class, -Certainty) %>%
+        mutate(
+            Probability_higher_PO = palata_T1_pred_probs$higher_PO,
+            Probability_lower_PO = 1 - palata_T1_pred_probs$higher_PO,
+            Predicted_Class = factor( 
+                ifelse(palata_T1_pred_probs$higher_PO >= optimal_threshold_f1, "higher_PO", "lower_PO"), 
+                levels = c("lower_PO", "higher_PO")
+            )
+        )
+
+
+    # --- STEP 8b: Apply STACKED ENSEMBLE Model to New Data (T2) ---
+    cat("\n\n--- Applying STACKED ENSEMBLE Model to palata_all_T2 Dataset ---\n")
+    missing_in_T2 <- setdiff(original_predictors, names(palata_all_T2))
+    if (length(missing_in_T2) > 0) stop(paste("Missing predictors in T2:", paste(missing_in_T2, collapse=", ")))
+
+    # --- NO type = "prob" here ---
+    palata_T2_pred_probs <- predict(stack_model_final, newdata = palata_all_T2)
+    
+    palata_T2_calibrated_probs_vector <- palata_T2_pred_probs$higher_PO
+    if (!is.null(calibration_model_final)) {
+        palata_T2_calibrated_probs_vector <- predict(calibration_model_final, 
+                                                    newdata = data.frame(higher_PO = palata_T2_pred_probs$higher_PO),
+                                                   type = "response")
+    } else { 
+        cat("Using uncalibrated probabilities for T2.\n") 
+    }
+    
+    results_T2 <- data.frame( 
+        SampleID = rownames(palata_all_T2),
+        Probability_lower_PO = 1 - palata_T2_calibrated_probs_vector,
+        Probability_higher_PO = palata_T2_calibrated_probs_vector,
+        Predicted_Class = factor( 
+            ifelse(palata_T2_calibrated_probs_vector >= optimal_threshold_f1, "higher_PO", "lower_PO"), 
+            levels = c("lower_PO", "higher_PO")
+        ),
+        stringsAsFactors = FALSE 
+    ) %>%
+    mutate( 
+        Certainty = case_when( 
+            Predicted_Class == "higher_PO" ~ Probability_higher_PO / (Probability_lower_PO + 1e-9),
+            Predicted_Class == "lower_PO" ~ Probability_lower_PO / (Probability_higher_PO + 1e-9), 
+            TRUE ~ NA_real_
+        ) 
+    )
+    
+    write.csv(results_T2, "palata_all_T2_predictions_STACKED_calibrated.csv", row.names = FALSE)
+    cat("\nStacked model predictions for T2 saved.\n")
+
+    # --- Capture Stacked T2 results for plotting ---
+    stack_results_T2 <- results_T2 %>%
+        mutate(Model = "Stacked", # This is the *uncalibrated* stack for comparison
+               Dataset = "Predicted (Palata T2)") %>%
+        # Overwrite probs with uncalibrated for the aggregate plot
+        select(-Probability_lower_PO, -Probability_higher_PO, -Predicted_Class, -Certainty) %>%
+        mutate(
+            Probability_higher_PO = palata_T2_pred_probs$higher_PO,
+            Probability_lower_PO = 1 - palata_T2_pred_probs$higher_PO,
+            Predicted_Class = factor( 
+                ifelse(palata_T2_pred_probs$higher_PO >= optimal_threshold_f1, "higher_PO", "lower_PO"), 
+                levels = c("lower_PO", "higher_PO")
+            )
+        )
+
+
+    # --- STEP 8c (MODIFIED): Apply INDIVIDUAL Models to New Data ---
+    
+    cat("\n\n--- Applying INDIVIDUAL LEAKAGE-FREE Models to T1 & T2 Datasets ---\n")
+    
+    # NOTE: We use the SBF objects (or recipe-trained glmnet) directly, as predict() on them
+    # correctly handles the entire preprocessing and filtering pipeline.
+    individual_models_list <- list(
+        glmnet = model_glmnet_final,
+        rf = model_rf_final_sbf,
+        xgbTree = model_xgb_final_sbf,
+        pls = model_pls_final_sbf,
+        knn = model_knn_final_sbf
+    )
+    
+    # Get the original predictor names for the check
+    original_predictors <- setdiff(names(gordon_df), "PO")
+    
+    # --- NEW: Store all results in one list, ADDING STACKED RESULTS ---
+    all_individual_results <- list(
+        stacked_T1 = stack_results_T1,
+        stacked_T2 = stack_results_T2
+    )
+    
+    # --- NEW: Add Calibrated Stacked results (from T1/T2 objects) ---
+    all_individual_results$stacked_cal_T1 <- results_T1 %>%
+        select(SampleID, Probability_lower_PO, Probability_higher_PO, Predicted_Class) %>%
+        mutate(Model = "Stacked_Calibrated",
+               Dataset = "Predicted (Palata T1)")
+               
+    all_individual_results$stacked_cal_T2 <- results_T2 %>%
+        select(SampleID, Probability_lower_PO, Probability_higher_PO, Predicted_Class) %>%
+        mutate(Model = "Stacked_Calibrated",
+               Dataset = "Predicted (Palata T2)")
+    # --- END NEW ---
+
+    
+    # Loop through each model and generate predictions
+    for (model_name in names(individual_models_list)) {
+        
+        cat(paste("\n--- Predicting with model:", model_name, "---\n"))
+        current_model_obj <- individual_models_list[[model_name]]
+        
+        
+        # --- Predict on T1 ---
+        missing_in_T1 <- setdiff(original_predictors, names(palata_all_T1))
+        if (length(missing_in_T1) > 0) {
+             cat(paste("Skipping T1 for", model_name, "- Missing predictors:", 
+                       paste(missing_in_T1, collapse = ", "), "\n"))
+             results_T1_ind <- data.frame()
+        } else {
+            # --- FIX: Add type = "prob" for predict.train/predict.sbf ---
+            pred_probs_T1 <- predict(current_model_obj, newdata = palata_all_T1, type = "prob")
+            
+            # Use the uncalibrated probabilities for this analysis
+            probs_vector_T1 <- pred_probs_T1$higher_PO
+            
+             results_T1_ind <- data.frame(
+                SampleID = rownames(palata_all_T1),
+                Probability_lower_PO = 1 - probs_vector_T1,
+                Probability_higher_PO = probs_vector_T1,
+                Predicted_Class = factor(
+                     ifelse(probs_vector_T1 >= optimal_threshold_f1, "higher_PO", "lower_PO"),
+                    levels = c("lower_PO", "higher_PO")
+                ),
+                Model = model_name,
+                Dataset = "Predicted (Palata T1)",
+                stringsAsFactors = FALSE
+            )
+        }
+        
+        # --- Predict on T2 ---
+        missing_in_T2 <- setdiff(original_predictors, names(palata_all_T2))
+        if (length(missing_in_T2) > 0) {
+             cat(paste("Skipping T2 for", model_name, "- Missing predictors:", 
+                       paste(missing_in_T2, collapse = ", "), "\n"))
+             results_T2_ind <- data.frame()
+        } else {
+            # --- FIX: Add type = "prob" for predict.train/predict.sbf ---
+            pred_probs_T2 <- predict(current_model_obj, newdata = palata_all_T2, type = "prob")
+            
+             probs_vector_T2 <- pred_probs_T2$higher_PO
+            
+            results_T2_ind <- data.frame(
+                SampleID = rownames(palata_all_T2),
+                Probability_lower_PO = 1 - probs_vector_T2,
+                Probability_higher_PO = probs_vector_T2,
+                 Predicted_Class = factor(
+                    ifelse(probs_vector_T2 >= optimal_threshold_f1, "higher_PO", "lower_PO"),
+                    levels = c("lower_PO", "higher_PO")
+                ),
+                Model = model_name,
+                 Dataset = "Predicted (Palata T2)",
+                stringsAsFactors = FALSE
+            )
+        }
+        
+        all_individual_results[[paste0(model_name, "_T1")]] <- results_T1_ind
+        all_individual_results[[paste0(model_name, "_T2")]] <- results_T2_ind
+    }
+    
+    # Combine all prediction results into one large data frame
+    all_preds_df <- bind_rows(all_individual_results)
+    
+    # Save the individual predictions
+    write.csv(all_preds_df, "all_individual_model_predictions.csv", row.names = FALSE)
+    cat("\nAll individual model predictions saved.\n")
+
+
+    # --- STEP 9 (MODIFIED): Compare Class Distributions for ALL Models ---
+    cat("\n\n--- Generating Class Distribution Comparison Plot (All Models) ---\n")
+    
+    # 1. Get Training Data Counts
+    # We add a "Model" column here to allow faceting
+    training_counts_df <- gordon_df %>%
+         count(PO, name = "n") %>%
+        rename(Class = PO) %>%
+        mutate(Dataset = "Training (Gordon)",
+               Model = "Training Data") # Special 'Model' category
+    
+    # 2. Get Predicted Counts (T1 and T2)
+    # We group by *both* Model and Dataset
+    if (exists("all_preds_df") && nrow(all_preds_df) > 0) {
+        predicted_counts_df <- all_preds_df %>%
+             count(Model, Dataset, Predicted_Class, name = "n") %>%
+            rename(Class = Predicted_Class)
+    } else {
+         predicted_counts_df <- data.frame(Model=character(), Dataset=character(),
+                                          Class = factor(), n = integer())
+    }
+     
+    # 3. Combine Training and Predicted
+    # We need to bind training counts to *each* model's data for plotting
+    # --- NEW: Added "Stacked_Calibrated" to the list ---
+    model_names <- c("glmnet", "rf", "xgbTree", "pls", "knn", "Stacked", "Stacked_Calibrated")
+    
+    # Create a version of training data for each model facet
+    training_for_all_models <- purrr::map_dfr(model_names, ~{
+        training_counts_df %>% mutate(Model = .x)
+    })
+    
+    # Bind the 'real' predictions with the repeated training data
+    combined_counts_df <- bind_rows(predicted_counts_df, training_for_all_models)
+    
+    # 4. Calculate Proportions
+    combined_proportions_df <- combined_counts_df %>%
+        filter(n > 0) %>%
+        group_by(Model, Dataset) %>%
+        mutate(Proportion = n / sum(n)) %>%
+        ungroup() %>%
+        # Ensure factor levels are correct
+        mutate(Dataset = factor(Dataset, 
+                                levels = c("Training (Gordon)",
+                                           "Predicted (Palata T1)", 
+                                            "Predicted (Palata T2)")),
+               Model = factor(Model, levels = model_names))
+
+    # 5. Generate the Faceted Plot
+    if (nrow(combined_proportions_df) > 0) {
+        
+        p_relative_faceted <- ggplot(combined_proportions_df, 
+                                   aes(x = Dataset, y = Proportion, fill = Class)) +
+            geom_bar(stat = "identity", position = "stack", color = "white", width = 0.7) +
+            geom_text(aes(label = scales::percent(Proportion, accuracy = 1)),
+                     position = position_stack(vjust = 0.5), 
+                      color = "white", size = 3.5, fontface = "bold") +
+            
+            # Facet by Model
+            facet_wrap(~ Model, ncol = 3) + # 3 columns
+            
+            scale_fill_manual(values = c("lower_PO" = "darkred", "higher_PO" = "darkblue"), drop = FALSE) +
+            labs(title = "Relative Class Proportions: Individual & Stacked Models",
+                 subtitle = "Comparing Training Data vs. Predicted Datasets for Each Model",
+                 x = "Dataset", y = "Proportion", fill = "Class") +
+            scale_y_continuous(labels = scales::percent_format()) +
+            theme_minimal() +
+            theme(
+                plot.title = element_text(hjust = 0.5, face = "bold"),
+                plot.subtitle = element_text(hjust = 0.5),
+                axis.text.x = element_text(angle = 45, hjust = 1),
+                 # Add a border/background to the facet labels
+                strip.text = element_text(face = "bold", size = 10, 
+                                          margin = ggplot2::margin(t = 2, b = 2)),
+                strip.background = element_rect(fill = "grey90", color = "grey50")
+            )
+        
+        print(p_relative_faceted)
+        ggsave("relative_proportions_individual_models.png", p_relative_faceted, 
+               width = 12, height = 10, dpi = 300) # Adjusted size
+    } else {
+         cat("Cannot generate distribution plot: No valid prediction data available.\n")
+    }
+
+} else {
+    cat("\nSTACK MODEL TRAINING FAILED. Skipping steps 6-9.\n")
+}
+
+# --- Stop Parallel Cluster ---
+stopCluster(cl)
+registerDoSEQ()
+
+cat("\n\n--- CODE SUCCESSFULLY COMPLETED ---\n")
